@@ -1,0 +1,113 @@
+name: build-libsdl-arcarm64
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: 环境信息
+        run: |
+          uname -m
+          nproc
+          free -h
+          df -h /
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-17-jdk libsdl2-dev libgl-dev \
+                                  libdrm-dev libgbm-dev unzip curl file
+          java -version
+          sdl2-config --cflags --libs
+
+      - name: 取 Arc 源码
+        run: git clone --depth 1 https://github.com/Anuken/Arc.git arc
+
+      - name: 注入 aarch64 目标
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("arc/backends/backend-sdl/build.gradle")
+          s = p.read_text()
+          marker = "// ---- arm64 (aarch64) target, injected ----"
+          if marker not in s:
+              anchor = '    sharedLibName = "sdl-arc"'
+              assert anchor in s, "anchor not found"
+              block = anchor + """
+          
+                  // ---- arm64 (aarch64) target, injected ----
+                  addLinux(x64, ARM){
+                      cppFlags += execCmd("sdl2-config --cflags").trim().split(/\\s+/)
+                      cFlags = cppFlags
+                      libraries = (execCmd("sdl2-config --libs") + " -Wl,-Bdynamic -lGL").trim().split(/\\s+/)
+                      linkerFlags = ["-shared"]
+                  }"""
+              p.write_text(s.replace(anchor, block, 1))
+              print("patched")
+          else:
+              print("already patched")
+          PY
+
+      - name: 列出 jnigen 任务
+        working-directory: arc
+        run: |
+          chmod +x gradlew
+          ./gradlew :backends:backend-sdl:tasks --all > /tmp/tasks.txt 2>&1 || true
+          grep -i "jnigenBuildLinux" /tmp/tasks.txt || true
+
+      - name: 编译 arm64 原生库
+        working-directory: arc
+        run: |
+          set -o pipefail
+          TASK=$(grep -oE 'jnigenBuildLinux_[A-Za-z0-9_]+' /tmp/tasks.txt | head -1 || true)
+          if [ -z "$TASK" ]; then TASK=jnigenBuildLinux_Arm_64; fi
+          echo "task = $TASK"
+          ./gradlew ":backends:backend-sdl:$TASK" --no-daemon --stacktrace \
+            --console=plain 2>&1 | tee /tmp/build.log | tail -150
+
+      - name: 收集产物
+        if: always()
+        run: |
+          mkdir -p out
+          find arc -name "*.so" -printf "%p %s\n" || true
+          SO=$(find arc -name "libsdl-arcarm64.so" | head -1 || true)
+          if [ -n "$SO" ]; then
+            cp "$SO" out/
+            file out/libsdl-arcarm64.so
+            ls -lh out
+          fi
+
+      - name: 失败时把构建日志提交回仓库
+        if: failure()
+        run: |
+          if [ -f /tmp/build.log ]; then cp /tmp/build.log build.log; else echo "no build.log" > build.log; fi
+          git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" logs
+          cp build.log logs/build.log
+          cd logs
+          git -c user.name=ci -c user.email=ci@local add build.log
+          git -c user.name=ci -c user.email=ci@local commit -m "ci: build log" || true
+          git push || true
+
+      - name: 上传 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libsdl-arcarm64
+          path: out/
+          if-no-files-found: warn
+
+      - name: 发布到 Release
+        if: hashFiles('out/libsdl-arcarm64.so') != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: natives
+          name: arm64 natives
+          body: 由 CI 自动构建的 libsdl-arcarm64.so
+          files: out/libsdl-arcarm64.so
