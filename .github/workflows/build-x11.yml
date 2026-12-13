@@ -1,0 +1,78 @@
+name: Build Termux:X11 app and loader
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-x11.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone termux-x11 with submodules
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/termux/termux-x11.git src
+          cd src
+          git submodule update --init --recursive --jobs 8 --depth 1
+          git log -1 --format='%H %s'
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-tx11-${{ hashFiles('src/**/*.gradle*') }}
+          restore-keys: |
+            ${{ runner.os }}-tx11-
+
+      - name: Install NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;29.0.14206865" "platforms;android-34" "build-tools;34.0.0" || true
+
+      - name: Build
+        run: |
+          set -o pipefail
+          cd src
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/build.log
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          find src/lorie-app/build/outputs/apk -name '*.apk' -exec cp -v {} out/ \; || true
+          find src/shell-loader/build/outputs/companion -name '*.deb' -exec cp -v {} out/ \; || true
+          find src/shell-loader/build/loader -type f -exec cp -v {} out/ \; 2>/dev/null | head -50 || true
+          cp /tmp/build.log out/build.log || true
+          ls -lh out
+
+      - name: Publish release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: x11
+          name: Termux:X11 matched pair
+          body: |
+            termux-x11 APK and companion loader built from termux/termux-x11 source,
+            both signed / embedding the same committed testkey_untrusted.jks.
+          files: out/*
+
+      - name: Dump log on failure
+        if: failure()
+        run: tail -200 /tmp/build.log || true
